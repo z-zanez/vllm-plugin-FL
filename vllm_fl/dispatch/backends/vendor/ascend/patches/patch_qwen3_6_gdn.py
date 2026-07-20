@@ -37,6 +37,9 @@ FL plugin on vLLM 0.13:
   sigmoid gating + q/k L2 norm + delta-rule state update in a single
   launch. Set ``VLLM_FL_DISABLE_FUSED_DECODE_GDN=1`` to fall back to the
   AscendC ops.
+* ``RMSNormGated.forward_oot`` runs the fused Triton
+  ``layer_norm_fwd_1pass`` kernel (ported from vllm-ascend) instead of the
+  decomposed eager ``forward_native`` chain.
 * Fresh (all-zero ``initial_state``) prefill batches run the fused
   PTO/Bisheng megakernel (vllm-ascend PR #8872 port,
   ``vllm_fl/ops/pto_chunk_gdn``): all six GDN stages in a single launch.
@@ -84,7 +87,7 @@ import torch
 from vllm.attention.backends.abstract import AttentionMetadata
 from vllm.attention.backends.utils import PAD_SLOT_ID
 from vllm.forward_context import get_forward_context
-from vllm.model_executor.layers.layernorm import GemmaRMSNorm
+from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNormGated
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
 from vllm.model_executor.models.qwen3_next import Qwen3NextGatedDeltaNet
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
@@ -94,6 +97,7 @@ import vllm.model_executor.models.qwen3_next as _qwen3_next_lib
 
 from ..impl.fla.fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update
 from ..impl.fla.l2norm import l2norm_fwd
+from ..impl.linearnorm.layernorm_gated import rmsnorm_gated_fwd
 
 logger = logging.getLogger(__name__)
 
@@ -685,6 +689,33 @@ class AscendCGemmaRMSNorm(GemmaRMSNorm):
         return x
 
 
+class AscendCRMSNormGated(RMSNormGated):
+    """RMSNormGated backed by the fused Triton ``layer_norm_fwd_1pass`` kernel.
+
+    The upstream OOT fallback (``forward_native``) decomposes the gated RMS
+    norm into a long chain of eager ops (silu/pow/mean/rsqrt/mul), which is
+    a major decode-stage cost for GDN layers; the fused kernel runs the
+    whole norm (+ SiLU gating) in one launch, same as vllm-ascend's
+    ``AscendRMSNormGated``.
+    """
+
+    def forward_oot(
+        self,
+        x: torch.Tensor,
+        z: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if z is None:
+            return RMSNormGated.forward_native(self, x, z)
+        return rmsnorm_gated_fwd(
+            x,
+            self.weight,
+            z,
+            eps=self.eps,
+            group_size=self.group_size,
+            norm_before_gate=self.norm_before_gate,
+        )
+
+
 def patch_qwen3_6_gdn() -> bool:
     """Apply the AscendC GDN patch for Qwen3.5/Qwen3.6.
 
@@ -698,10 +729,11 @@ def patch_qwen3_6_gdn() -> bool:
     Qwen3NextGatedDeltaNet._forward_core = AscendCGatedDeltaNet._forward_core
     _patch_mamba_cache_dense_layout()
     GemmaRMSNorm.forward_oot = AscendCGemmaRMSNorm.forward_oot
+    RMSNormGated.forward_oot = AscendCRMSNormGated.forward_oot
     if _pto_available():
         _patch_gdn_metadata_host_flags()
     logger.info(
-        "Patched Qwen3NextGatedDeltaNet and GemmaRMSNorm for Ascend "
+        "Patched Qwen3NextGatedDeltaNet and GemmaRMSNorm/RMSNormGated for Ascend "
         "(AscendC causal_conv1d / fused_gdn_gating / recurrent_gated_delta_rule "
         "/ gemma_rms_norm, fused Triton sigmoid-gating delta-rule decode: %s, "
         "PTO megakernel for fresh prefill: %s)",
