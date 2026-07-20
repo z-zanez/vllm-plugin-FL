@@ -97,7 +97,7 @@ import vllm.model_executor.models.qwen3_next as _qwen3_next_lib
 
 from ..impl.fla.fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update
 from ..impl.fla.l2norm import l2norm_fwd
-from ..impl.linearnorm.layernorm_gated import rmsnorm_gated_fwd
+from ..impl.linearnorm.layernorm_gated import rmsnorm_gated_oot
 
 logger = logging.getLogger(__name__)
 
@@ -706,7 +706,7 @@ class AscendCRMSNormGated(RMSNormGated):
     ) -> torch.Tensor:
         if z is None:
             return RMSNormGated.forward_native(self, x, z)
-        return rmsnorm_gated_fwd(
+        return rmsnorm_gated_oot(
             x,
             self.weight,
             z,

@@ -7,6 +7,7 @@
 
 import torch
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
 
 @triton.heuristics({"HAS_BIAS": lambda args: args["B"] is not None})
@@ -201,3 +202,42 @@ def rmsnorm_gated_fwd(
         is_rms_norm=True,
     )
     return y.reshape(x_shape_og)
+
+
+def _rmsnorm_gated_fwd_fake(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor | None = None,
+    eps: float = 1e-5,
+    group_size: int | None = None,
+    norm_before_gate: bool = True,
+) -> torch.Tensor:
+    return torch.empty_like(x)
+
+
+# Register the fused kernel as a vLLM custom op so Dynamo treats it as an
+# opaque node: torch 2.8 cannot trace user-defined Triton kernel launches
+# on Ascend (NPUDriver.get_current_device is skip-listed), so calling the
+# Triton wrapper directly from compiled model code crashes tracing.
+direct_register_custom_op(
+    op_name="rmsnorm_gated_fwd",
+    op_func=rmsnorm_gated_fwd,
+    mutates_args=[],
+    fake_impl=_rmsnorm_gated_fwd_fake,
+)
+
+
+def rmsnorm_gated_oot(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    z: torch.Tensor | None = None,
+    eps: float = 1e-5,
+    group_size: int | None = None,
+    norm_before_gate: bool = True,
+) -> torch.Tensor:
+    """Dynamo-safe entry point: dispatch through the registered custom op
+    when available (graph mode), otherwise call the Triton wrapper."""
+    op = getattr(torch.ops.vllm, "rmsnorm_gated_fwd", None)
+    if op is not None:
+        return op(x, weight, z, eps, group_size, norm_before_gate)
+    return rmsnorm_gated_fwd(x, weight, z, eps, group_size, norm_before_gate)
