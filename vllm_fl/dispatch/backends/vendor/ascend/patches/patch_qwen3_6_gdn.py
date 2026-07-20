@@ -31,12 +31,15 @@ FL plugin on vLLM 0.13:
   implementation by ``patch_fla_ops``).
 * ``npu_gemma_rms_norm`` / ``npu_add_rms_norm_bias`` back
   ``GemmaRMSNorm.forward_oot``.
-* Pure non-speculative decode batches skip the AscendC gating/recurrent
-  ops entirely and run one fused Triton kernel
-  (``fused_sigmoid_gating_delta_rule_update``, ported from vllm-ascend):
-  sigmoid gating + q/k L2 norm + delta-rule state update in a single
-  launch. Set ``VLLM_FL_DISABLE_FUSED_DECODE_GDN=1`` to fall back to the
-  AscendC ops.
+* Non-speculative decode batches run the q/k L2 norm + delta-rule state
+  update as one fused Triton kernel (``fused_recurrent_delta_rule_update``,
+  adapted from vllm-ascend's fused_sigmoid_gating_delta_rule_update) on top
+  of the AscendC ``npu_fused_gdn_gating`` op, replacing the separate
+  2x l2norm_fwd + npu_recurrent_gated_delta_rule calls. The in-kernel
+  sigmoid-gating section of the upstream kernel is miscompiled by the
+  Ascend Triton pipeline in this environment, so the gating stays on the
+  AscendC op. Set ``VLLM_FL_DISABLE_FUSED_DECODE_GDN=1`` to fall back to
+  the AscendC recurrent op.
 * ``RMSNormGated.forward_oot`` runs the fused Triton
   ``layer_norm_fwd_1pass`` kernel (ported from vllm-ascend) instead of the
   decomposed eager ``forward_native`` chain.
@@ -95,7 +98,7 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 import vllm.model_executor.models.qwen3_next as _qwen3_next_lib
 
-from ..impl.fla.fused_sigmoid_gating import fused_sigmoid_gating_delta_rule_update
+from ..impl.fla.fused_recurrent import fused_recurrent_delta_rule_update
 from ..impl.fla.l2norm import l2norm_fwd
 from ..impl.linearnorm.layernorm_gated import rmsnorm_gated_oot
 
@@ -201,9 +204,9 @@ def _build_actual_seq_lengths(
 
 
 def _fused_decode_gdn_enabled() -> bool:
-    """Whether to use the fused Triton decode kernel (sigmoid gating + q/k
-    L2 norm + recurrent delta-rule update in a single launch, ported from
-    vllm-ascend) for pure non-speculative decode batches."""
+    """Whether to use the fused Triton decode kernel (q/k L2 norm +
+    recurrent delta-rule state update in a single launch, adapted from
+    vllm-ascend) for non-speculative decode batches."""
     return os.environ.get("VLLM_FL_DISABLE_FUSED_DECODE_GDN", "0") != "1"
 
 
@@ -504,21 +507,9 @@ class AscendCGatedDeltaNet(Qwen3NextGatedDeltaNet):
         )
 
         # 2. Recurrent attention
-        # Pure non-speculative decode batches run a single fused Triton
-        # kernel (ported from vllm-ascend) that computes the sigmoid gating,
-        # applies the q/k L2 norm and performs the recurrent delta-rule
-        # state update, replacing the separate npu_fused_gdn_gating +
-        # 2x l2norm_fwd + npu_recurrent_gated_delta_rule calls.
-        pure_decode = (
-            spec_sequence_masks is None
-            and attn_metadata.num_prefills == 0
-            and attn_metadata.num_decodes > 0
-            and _fused_decode_gdn_enabled()
+        g, beta = torch.ops._C_ascend.npu_fused_gdn_gating(
+            self.A_log, a, b, self.dt_bias.to(self.A_log.dtype)
         )
-        if not pure_decode:
-            g, beta = torch.ops._C_ascend.npu_fused_gdn_gating(
-                self.A_log, a, b, self.dt_bias.to(self.A_log.dtype)
-            )
 
         if spec_sequence_masks is not None:
             if attn_metadata.num_prefills == 0 and attn_metadata.num_decodes == 0:
@@ -531,16 +522,11 @@ class AscendCGatedDeltaNet(Qwen3NextGatedDeltaNet):
                 beta_spec = beta.index_select(1, spec_token_indx)
                 g_non_spec = g.index_select(1, non_spec_token_indx)
                 beta_non_spec = beta.index_select(1, non_spec_token_indx)
-        elif not pure_decode:
+        else:
             g_spec = None
             beta_spec = None
             g_non_spec = g
             beta_non_spec = beta
-        else:
-            g_spec = None
-            beta_spec = None
-            g_non_spec = None
-            beta_non_spec = None
 
         # 2.1: Process the multi-query part
         if spec_sequence_masks is not None:
@@ -608,20 +594,18 @@ class AscendCGatedDeltaNet(Qwen3NextGatedDeltaNet):
                 last_recurrent_state.transpose(-1, -2).contiguous().to(ssm_state.dtype)
             )
         elif attn_metadata.num_decodes > 0:
-            if pure_decode:
-                # One fused launch: sigmoid gating + q/k L2 norm +
-                # delta-rule state update (state kept in the (Hv, Dv, Dk)
-                # AscendC layout; the kernel handles the transposed access).
-                core_attn_out_non_spec = fused_sigmoid_gating_delta_rule_update(
-                    A_log=self.A_log.contiguous(),
-                    a=a.contiguous(),
-                    dt_bias=self.dt_bias.contiguous(),
-                    softplus_beta=1.0,
-                    softplus_threshold=20.0,
+            if _fused_decode_gdn_enabled():
+                # One fused Triton launch: q/k L2 norm + delta-rule state
+                # update (state kept in the (Hv, Dv, Dk) AscendC layout,
+                # which the kernel accesses in its native v-major
+                # orientation). The sigmoid gating above stays on the
+                # AscendC npu_fused_gdn_gating op.
+                core_attn_out_non_spec = fused_recurrent_delta_rule_update(
                     q=query_non_spec.contiguous(),
                     k=key_non_spec.contiguous(),
                     v=value_non_spec.contiguous(),
-                    b=b.contiguous(),
+                    g=g_non_spec.squeeze(0).contiguous(),
+                    beta=beta_non_spec.squeeze(0).contiguous(),
                     initial_state_source=ssm_state,
                     initial_state_indices=non_spec_state_indices_tensor[
                         : attn_metadata.num_decodes
@@ -735,7 +719,7 @@ def patch_qwen3_6_gdn() -> bool:
     logger.info(
         "Patched Qwen3NextGatedDeltaNet and GemmaRMSNorm/RMSNormGated for Ascend "
         "(AscendC causal_conv1d / fused_gdn_gating / recurrent_gated_delta_rule "
-        "/ gemma_rms_norm, fused Triton sigmoid-gating delta-rule decode: %s, "
+        "/ gemma_rms_norm, fused Triton delta-rule decode update: %s, "
         "PTO megakernel for fresh prefill: %s)",
         "on" if _fused_decode_gdn_enabled() else "off",
         "on" if _pto_available() else "off",

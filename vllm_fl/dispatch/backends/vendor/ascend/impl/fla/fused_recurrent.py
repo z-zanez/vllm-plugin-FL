@@ -22,16 +22,12 @@ from vllm.triton_utils import tl, triton
     }
 )
 @triton.jit(do_not_specialize=["T"])
-def fused_sigmoid_gating_delta_rule_update_kernel(
-    A_log,
-    a,
-    dt_bias,
-    softplus_beta,
-    softplus_threshold,
+def fused_recurrent_delta_rule_update_kernel(
     q,
     k,
     v,
-    b,
+    g,
+    beta,
     o,
     h0_source,
     h0_indices,
@@ -50,7 +46,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     IS_VARLEN: tl.constexpr,
 ):
     """
-    Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
+    Recurrent delta-rule decode update: q/k L2 norm + state update + output
+    in a single launch. The sigmoid gating (g/beta) is computed outside by
+    the AscendC ``npu_fused_gdn_gating`` op — the in-kernel gating section
+    of the upstream fused_sigmoid_gating_delta_rule_update kernel is
+    miscompiled by the Ascend Triton pipeline in this environment.
     """
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -73,13 +73,9 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     p_q = q + (bos * H + i_h) * K + o_k
     p_k = k + (bos * H + i_h) * K + o_k
     p_v = v + (bos * HV + i_hv) * V + o_v
-    p_b = b + bos * HV + i_hv
+    p_g = g + bos * HV + i_hv
+    p_beta = beta + bos * HV + i_hv
     p_o = o + ((i_k * all + bos) * HV + i_hv) * V + o_v
-
-    # Gating computation pointers
-    p_A_log = A_log + i_hv
-    p_a = a + bos * HV + i_hv
-    p_dt_bias = dt_bias + i_hv
 
     mask_k = o_k < K
     mask_v = o_v < V
@@ -87,11 +83,11 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     # NOTE: the FL ssm state cache is laid out per slot as (HV, V, K)
     # (v-major), as required by the AscendC recurrent_gated_delta_rule
     # kernel, while the upstream kernel this is adapted from assumes the
-    # FLA (HV, K, V) layout. The state tile is therefore loaded/stored
-    # through a transposed pointer grid.
+    # FLA (HV, K, V) layout. The state tile is therefore kept in the
+    # native (BV, BK) v-major orientation end to end.
     mask_h_t = mask_v[:, None] & mask_k[None, :]
 
-    b_h = tl.zeros([BK, BV], dtype=tl.float32)
+    b_h = tl.zeros([BV, BK], dtype=tl.float32)
     if USE_INITIAL_STATE:
         idx = tl.load(h0_indices + i_n).to(tl.int64)
         # if idx >= 0:
@@ -99,35 +95,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         p_h0 = h0_source + tmp0 * HV * K * V + i_hv * K * V + o_v[:, None] * K + o_k[None, :]
         temp1 = tl.load(p_h0, mask=mask_h_t, other=0).to(tl.float32)
         temp2 = tl.zeros_like(temp1)
-        value0 = tl.where(idx < 0, temp2, temp1)
-        b_h += tl.trans(value0)
+        b_h += tl.where(idx < 0, temp2, temp1)
 
     for i in range(0, T):
         # Load inputs
         b_q = tl.load(p_q + i * H * K, mask=mask_k, other=0).to(tl.float32)
         b_k = tl.load(p_k + i * H * K, mask=mask_k, other=0).to(tl.float32)
         b_v = tl.load(p_v + i * HV * V, mask=mask_v, other=0).to(tl.float32)
-        b_b = tl.load(p_b + i * HV).to(tl.float32)
-
-        # Compute sigmoid gating
-        # Load gating parameters
-        b_A_log = tl.load(p_A_log).to(tl.float32)
-        b_a = tl.load(p_a + i * HV).to(tl.float32)
-        b_dt_bias = tl.load(p_dt_bias).to(tl.float32)
-
-        # Compute g = -exp(A_log) * softplus(a + dt_bias)
-        x = b_a + b_dt_bias
-        beta_x = softplus_beta * x
-        # Apply softplus with numerical stability
-        softplus_x = tl.where(
-            beta_x <= softplus_threshold,
-            (1.0 / softplus_beta) * tl.log(1.0 + tl.exp(beta_x)),
-            x,
-        )
-        b_g = -tl.exp(b_A_log) * softplus_x
-
-        # Compute beta = sigmoid(b)
-        b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+        b_g = tl.load(p_g + i * HV).to(tl.float32)
+        b_beta = tl.load(p_beta + i * HV).to(tl.float32)
 
         # Apply L2 normalization if enabled
         if USE_QK_L2NORM_IN_KERNEL:
@@ -139,17 +115,17 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # Apply gating to hidden state: h *= exp(g)
         b_h *= tl.exp(b_g)
 
-        # Delta rule: v -= sum(h * k, dim=0)
-        b_v -= tl.sum(b_h * b_k[:, None], 0)
+        # Delta rule: v -= sum(h * k, dim=1)
+        b_v -= tl.sum(b_h * b_k[None, :], 1)
 
         # Apply beta gating: v *= beta
         b_v *= b_beta
 
-        # Update hidden state: h += k[:, None] * v[None, :]
-        b_h += b_k[:, None] * b_v[None, :]
+        # Update hidden state: h += v[:, None] * k[None, :]
+        b_h += b_v[:, None] * b_k[None, :]
 
-        # Compute output: o = sum(h * q, dim=0)
-        b_o = tl.sum(b_h * b_q[:, None], 0)
+        # Compute output: o = sum(h * q, dim=1)
+        b_o = tl.sum(b_h * b_q[None, :], 1)
         tl.store(p_o + i * HV * V, b_o.to(p_o.dtype.element_ty), mask=mask_v)
 
     # Store final state back to h0_source with bounds checking
@@ -157,19 +133,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         idx = tl.load(h0_indices + i_n).to(tl.int64)
         if idx >= 0:
             p_h0 = h0_source + idx * HV * K * V + i_hv * K * V + o_v[:, None] * K + o_k[None, :]
-            tl.store(p_h0, tl.trans(b_h).to(p_h0.dtype.element_ty), mask=mask_h_t)
+            tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h_t)
 
 
-def fused_sigmoid_gating_delta_rule_update(
-    A_log: torch.Tensor,
-    a: torch.Tensor,
-    dt_bias: torch.Tensor,
-    softplus_beta: float,
-    softplus_threshold: float,
+def fused_recurrent_delta_rule_update(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    b: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
     initial_state_source: torch.Tensor,
     initial_state_indices: torch.Tensor,
     scale: float = None,
@@ -177,9 +149,11 @@ def fused_sigmoid_gating_delta_rule_update(
     cu_seqlens: torch.Tensor = None,
 ):
     """
-    Fused triton implementation of sigmoid gating delta rule update.
-    This function uses a single fused kernel that combines both sigmoid gating computation
-    and the recurrent delta rule update for better performance.
+    Fused triton implementation of the recurrent gated delta-rule decode
+    update: q/k L2 norm + state update + output in a single kernel launch.
+
+    ``g`` (log-space forget gate) and ``beta`` are precomputed (by the
+    AscendC ``npu_fused_gdn_gating`` op) with shape ``[B * T, HV]``.
 
     Note: ``initial_state_source`` must use the FL per-slot (HV, V, K) state
     layout (v-major), consistent with the AscendC GDN kernels.
@@ -198,6 +172,20 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
 
+    if cu_seqlens is not None:
+        # Workaround for an Ascend Triton pipeline issue observed on this
+        # stack: the first scheduled program (i_nh == 0) sporadically
+        # produces a corrupted state/output tile (verified on 910B4-1 with
+        # the CANN 8.5.0 bishengir pipeline; every other program is exact).
+        # Prepending a dummy empty sequence (bos == eos, negative state
+        # index => no loads applied and no stores) absorbs the faulty
+        # program; all real sequences shift to healthy programs.
+        cu_seqlens = torch.cat([cu_seqlens.new_zeros(1), cu_seqlens])
+        initial_state_indices = torch.cat(
+            [initial_state_indices.new_full((1,), -1), initial_state_indices]
+        )
+        N += 1
+
     o = q.new_empty(NK, *v.shape)
     grid = (NK, NV, N * HV)
 
@@ -208,16 +196,12 @@ def fused_sigmoid_gating_delta_rule_update(
     if not cu_seqlens.is_contiguous():
         cu_seqlens = cu_seqlens.contiguous()
 
-    fused_sigmoid_gating_delta_rule_update_kernel[grid](
-        A_log=A_log,
-        a=a,
-        dt_bias=dt_bias,
-        softplus_beta=softplus_beta,
-        softplus_threshold=softplus_threshold,
+    fused_recurrent_delta_rule_update_kernel[grid](
         q=q,
         k=k,
         v=v,
-        b=b,
+        g=g,
+        beta=beta,
         o=o,
         h0_source=initial_state_source,
         h0_indices=initial_state_indices,
