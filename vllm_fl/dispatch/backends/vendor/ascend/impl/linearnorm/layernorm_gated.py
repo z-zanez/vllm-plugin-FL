@@ -140,8 +140,11 @@ def layer_norm_fwd_npu(
     if group_size > BLOCK_N:
         raise RuntimeError("Feature dim too large.")
 
-    # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity
-    BLOCK_M = 64  # Tune this based on your NPU's register/shared memory
+    # Choose BLOCK_M: e.g., 16, 32, 64 — depends on NPU vector core capacity.
+    # NOTE: 64 overflows the 192KB unified buffer on 910B with the
+    # multi-buffering enabled by the Ascend Triton pipeline here
+    # (requires 1710080 bits > 1572864 bits available), keep 32.
+    BLOCK_M = 32  # Tune this based on your NPU's register/shared memory
 
     # Now grid is (num blocks over M, num groups)
     grid = (triton.cdiv(M, BLOCK_M), ngroups)
