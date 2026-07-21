@@ -2503,24 +2503,37 @@ class ModelRunnerFL(
                 self._execute_mm_encoder(scheduler_output)
                 mm_embeds, is_mm_embed = self._gather_mm_embeddings(scheduler_output)
 
-            # NOTE(woosuk): To unify token ids and soft tokens (vision
-            # embeddings), we always use embeddings (rather than token ids)
-            # as input to the multimodal model, even when the input is text.
-            inputs_embeds_scheduled = self.model.embed_input_ids(
-                self.input_ids.gpu[:num_scheduled_tokens],
-                multimodal_embeddings=mm_embeds,
-                is_multimodal=is_mm_embed,
-            )
+            if mm_embeds:
+                # NOTE(woosuk): To unify token ids and soft tokens (vision
+                # embeddings), we always use embeddings (rather than token ids)
+                # as input to the multimodal model, even when the input is text.
+                inputs_embeds_scheduled = self.model.embed_input_ids(
+                    self.input_ids.gpu[:num_scheduled_tokens],
+                    multimodal_embeddings=mm_embeds,
+                    is_multimodal=is_mm_embed,
+                )
 
-            # TODO(woosuk): Avoid the copy. Optimize.
-            self.inputs_embeds.gpu[:num_scheduled_tokens].copy_(inputs_embeds_scheduled)
+                # TODO(woosuk): Avoid the copy. Optimize.
+                self.inputs_embeds.gpu[:num_scheduled_tokens].copy_(inputs_embeds_scheduled)
 
-            input_ids = None
-            inputs_embeds = self.inputs_embeds.gpu[:num_input_tokens]
-            model_kwargs = {
-                **self._init_model_kwargs(num_scheduled_tokens),
-                **self._extract_mm_kwargs(scheduler_output),
-            }
+                input_ids = None
+                inputs_embeds = self.inputs_embeds.gpu[:num_input_tokens]
+                model_kwargs = {
+                    **self._init_model_kwargs(num_scheduled_tokens),
+                    **self._extract_mm_kwargs(scheduler_output),
+                }
+            else:
+                # Text-only batch: pass token ids so that the embedding layer
+                # runs inside the captured graph instead of eagerly on the
+                # host every step (the eager path also issues a per-step
+                # VocabParallelEmbedding allreduce plus an inputs_embeds
+                # buffer copy). NOTE: the graph is then captured with
+                # input_ids; a later multimodal batch would replay it with
+                # mismatched inputs, so this fast path must not be used when
+                # multimodal inputs are actually served.
+                input_ids = self.input_ids.gpu[:num_input_tokens]
+                inputs_embeds = None
+                model_kwargs = self._init_model_kwargs(num_input_tokens)
         elif self.enable_prompt_embeds and is_first_rank:
             # Get the input embeddings for the tokens that are not input embeds,
             # then put them into the appropriate positions.
