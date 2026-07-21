@@ -53,7 +53,15 @@ def fused_recurrent_delta_rule_update_kernel(
     miscompiled by the Ascend Triton pipeline in this environment.
     """
     i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_n, i_hv = i_nh // HV - 1, i_nh % HV
+    # The grid carries one dummy group of HV programs up front: the first
+    # scheduled program on this Ascend Triton pipeline sporadically
+    # produces a corrupted state/output tile (verified on 910B4-1 with the
+    # CANN 8.5.0 bishengir pipeline; every other program is exact), so it
+    # is made to return immediately and all real sequences are shifted to
+    # healthy programs.
+    if i_n < 0:
+        return
     i_h = i_hv // (HV // H)
 
     if IS_VARLEN:
@@ -173,17 +181,9 @@ def fused_recurrent_delta_rule_update(
         assert scale > 0, "scale must be positive"
 
     if cu_seqlens is not None:
-        # Workaround for an Ascend Triton pipeline issue observed on this
-        # stack: the first scheduled program (i_nh == 0) sporadically
-        # produces a corrupted state/output tile (verified on 910B4-1 with
-        # the CANN 8.5.0 bishengir pipeline; every other program is exact).
-        # Prepending a dummy empty sequence (bos == eos, negative state
-        # index => no loads applied and no stores) absorbs the faulty
-        # program; all real sequences shift to healthy programs.
-        cu_seqlens = torch.cat([cu_seqlens.new_zeros(1), cu_seqlens])
-        initial_state_indices = torch.cat(
-            [initial_state_indices.new_full((1,), -1), initial_state_indices]
-        )
+        # One extra group of dummy programs is prepended in the grid (the
+        # kernel returns immediately for them) to absorb the corrupted
+        # first scheduled program; no tensor padding needed.
         N += 1
 
     o = q.new_empty(NK, *v.shape)
