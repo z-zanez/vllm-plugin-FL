@@ -4209,8 +4209,13 @@ class ModelRunnerFL(
             assert num_tokens_padded <= self.max_num_tokens
             model_kwargs = self._init_model_kwargs(num_tokens_padded)
             if self.supports_mm_inputs and not self.model_config.is_encoder_decoder:
-                input_ids = None
-                inputs_embeds = self.inputs_embeds.gpu[:num_tokens_padded]
+                # Match the text-only fast path in _preprocess: pass token
+                # ids so the compiled model is traced with the same
+                # input_ids signature that text-only decode steps use
+                # (otherwise the cached Dynamo guard on inputs_embeds.size()
+                # crashes on None at the first real text call).
+                input_ids = self.input_ids.gpu[:num_tokens_padded]
+                inputs_embeds = None
                 model_kwargs = {
                     **model_kwargs,
                     **self._dummy_mm_kwargs(num_reqs),
