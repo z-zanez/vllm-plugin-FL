@@ -1626,14 +1626,28 @@ class ModelRunnerFL(
             return blk_table_tensor, slot_mapping
 
         block_table_gid_0, slot_mapping_gid_0 = _get_block_table_and_slot_mapping(0)
+
+        # Stage num_computed_tokens through a reused pinned buffer: the
+        # upstream InputBatch tensor is pageable (numpy-backed), and the GDN
+        # metadata builder uploads it to the device every step with a
+        # synchronous .to() -- a pageable staging copy that can stall the
+        # decode-step host path.
+        _nct = self.input_batch.num_computed_tokens_cpu_tensor[:num_reqs_padded]
+        if (
+            getattr(self, "_nct_pinned", None) is None
+            or self._nct_pinned.numel() < num_reqs_padded
+        ):
+            self._nct_pinned = torch.empty(
+                max(num_reqs_padded, 64), dtype=_nct.dtype, pin_memory=True
+            )
+        self._nct_pinned[:num_reqs_padded].copy_(_nct)
+
         cm_base = CommonAttentionMetadata(
             query_start_loc=self.query_start_loc.gpu[: num_reqs_padded + 1],
             query_start_loc_cpu=self.query_start_loc.cpu[: num_reqs_padded + 1],
             seq_lens=self.seq_lens.gpu[:num_reqs_padded],
             _seq_lens_cpu=self.seq_lens.cpu[:num_reqs_padded],
-            _num_computed_tokens_cpu=self.input_batch.num_computed_tokens_cpu_tensor[
-                :num_reqs_padded
-            ],
+            _num_computed_tokens_cpu=self._nct_pinned[:num_reqs_padded],
             num_reqs=num_reqs_padded,
             num_actual_tokens=num_tokens_padded,
             max_query_len=max_query_len,

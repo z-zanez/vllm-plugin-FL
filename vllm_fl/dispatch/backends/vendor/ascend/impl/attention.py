@@ -259,6 +259,10 @@ class AscendAttentionMetadataBuilder:
         scheduler_config = vllm_config.scheduler_config
         self.chunked_prefill_enabled = scheduler_config.enable_chunked_prefill
 
+        # Reused pinned staging buffer for the per-step query_start_loc
+        # host-to-device upload (see build()).
+        self._qsl_pinned: torch.Tensor | None = None
+
     def _get_mask_builder(self) -> AttentionMaskBuilder:
         """Get or create the attention mask builder (cached at class level)."""
         cls = AscendAttentionMetadataBuilder
@@ -328,7 +332,19 @@ class AscendAttentionMetadataBuilder:
         # Create attention mask based on state
         attn_mask = self._make_attention_mask(attn_state)
 
-        query_start_loc = query_start_loc_cpu.pin_memory().to(
+        # Reuse a preallocated pinned staging buffer instead of allocating a
+        # new pinned tensor every step: torch's pin_memory() goes through the
+        # CachingHostAllocator, whose block reuse can synchronize with
+        # recorded streams and stall the decode-step host path.
+        n_qsl = query_start_loc_cpu.numel()
+        if self._qsl_pinned is None or self._qsl_pinned.numel() < n_qsl:
+            self._qsl_pinned = torch.empty(
+                max(n_qsl, 64),
+                dtype=query_start_loc_cpu.dtype,
+                pin_memory=True,
+            )
+        self._qsl_pinned[:n_qsl].copy_(query_start_loc_cpu)
+        query_start_loc = self._qsl_pinned[:n_qsl].to(
             self.device, non_blocking=True)
 
         return AscendMetadata(
